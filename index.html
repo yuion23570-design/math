@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MATH survivor</title>
+<style>
+  :root { --bg: #06182b; color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #lv { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 16px; background: rgba(0,0,0,.7); color: #fff; font-family: sans-serif; padding: 16px; box-sizing: border-box; }
+  #lv h2 { margin: 0; font-size: 28px; }
+  #cards { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; }
+  .card { width: 180px; background: #232838; border: 2px solid #4dabf7; border-radius: 12px; padding: 16px; cursor: pointer; text-align: center; }
+  .card:hover { background: #2e3550; }
+  .card .t { font-size: 12px; opacity: .7; }
+  .card .n { font-size: 18px; margin: 6px 0; }
+  .card .d { font-size: 14px; opacity: .9; }
+  #qz { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.75); font-family: sans-serif; padding: 16px; box-sizing: border-box; }
+  #qz .box { background: #1d2a44; color: #fff; border: 2px solid #ffd43b; border-radius: 14px; padding: 24px; width: min(460px, 100%); text-align: center; }
+  #qt { font-size: 13px; opacity: .75; }
+  #qq { font-size: 22px; margin: 14px 0 18px; line-height: 1.5; }
+  #qa { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  #qa button, #qa input { font-size: 18px; padding: 10px 16px; border-radius: 8px; border: 1px solid #4dabf7; background: #232838; color: #fff; min-width: 90px; }
+  #qa input { width: 120px; text-align: center; }
+  #qa button:hover { background: #2e3550; cursor: pointer; }
+  #qf { margin-top: 14px; font-size: 16px; min-height: 24px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="qz"><div class="box"><div id="qt"></div><div id="qq"></div><div id="qa"></div><div id="qf"></div></div></div>
+<div id="lv"><h2>레벨 업!</h2><div id="cards"></div><div style="opacity:.6;font-size:13px">카드를 클릭하거나 1, 2, 3 키를 누르세요</div></div>
+<script>
+// ===== 설정 =====
+const CFG = {
+  player: { speed: 160, r: 12, maxHp: 100, invuln: 0.5 },
+  weapon: { cooldown: 0.8, speed: 420, dmg: 2, life: 1.5, r: 5 },
+  monster: { r: 11, hp: 3, dmg: 8, maxCount: 300 },
+  gem: { r: 5, magnet: 70, speed: 320, value: 1 },
+  maxLevel: 100
+};
+
+// ===== 기본 세팅 =====
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0;
+function resize() {
+  const d = window.devicePixelRatio || 1;
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W * d; cv.height = H * d;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+// ===== 입력 =====
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if (game.over && (e.key === 'Enter' || e.key === ' ')) reset();
+  if (game.choices && !game.quiz && ['1', '2', '3'].includes(e.key)) pick(+e.key - 1);
+  if (game.quiz && game.quiz.mc && !game.quiz.done && ['1', '2', '3', '4'].includes(e.key)) answerQ(game.quiz.opts[+e.key - 1]);
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+// 터치: 화면을 누른 채 드래그하면 가상 조이스틱
+let touch = null;
+cv.addEventListener('pointerdown', e => {
+  if (game.over) { reset(); return; }
+  touch = { sx: e.clientX, sy: e.clientY, dx: 0, dy: 0 };
+});
+cv.addEventListener('pointermove', e => {
+  if (!touch) return;
+  const dx = e.clientX - touch.sx, dy = e.clientY - touch.sy;
+  const len = Math.hypot(dx, dy) || 1, k = Math.min(len, 50) / 50;
+  touch.dx = dx / len * k; touch.dy = dy / len * k;
+});
+addEventListener('pointerup', () => { touch = null; });
+
+// ===== 게임 상태 =====
+let game, player, monsters, bullets, gems;
+function reset() {
+  game = { time: 0, kills: 0, over: false, paused: false, spawnTimer: 0, fireTimer: 0, choices: null };
+  player = { x: 0, y: 0, hp: CFG.player.maxHp, inv: 0, xp: 0, level: 1, ab: { missile: 1 } };
+  monsters = []; bullets = []; gems = [];
+  document.getElementById('lv').style.display = 'none';
+  document.getElementById('qz').style.display = 'none';
+}
+reset();
+
+// ===== 경험치 / 레벨 / 능력 =====
+const POOL = [
+  { id: 'missile', type: '액티브', name: '마법 화살', desc: '가장 가까운 적에게 자동 발사. 강화 시 대미지, 발사 수 증가' },
+  { id: 'speed', type: '패시브', name: '신발', desc: '이동 속도 +8%' },
+  { id: 'hp', type: '패시브', name: '심장', desc: '최대 체력 +20' },
+  { id: 'cd', type: '패시브', name: '모래시계', desc: '쿨타임 -7%' },
+  { id: 'magnet', type: '패시브', name: '자석', desc: '보석 획득 범위 +25%' }
+];
+function lv(id) { return player.ab[id] || 0; }
+function need() { return 5 + 3 * (player.level - 1); }
+function stat() {
+  return {
+    speed: CFG.player.speed * (1 + 0.08 * lv('speed')),
+    maxHp: CFG.player.maxHp + 20 * lv('hp'),
+    cd: CFG.weapon.cooldown * (1 - 0.07 * lv('cd')),
+    magnet: CFG.gem.magnet * (1 + 0.25 * lv('magnet')),
+    dmg: CFG.weapon.dmg * (1 + 0.25 * (lv('missile') - 1))
+  };
+}
+function checkLevel() {
+  while (!game.choices && player.level < CFG.maxLevel && player.xp >= need()) {
+    player.xp -= need();
+    player.level += 1;
+    levelUp();
+  }
+}
+function levelUp() {
+  const opts = POOL.filter(a => lv(a.id) < 8).sort(() => Math.random() - 0.5);
+  if (!opts.length) return;
+  game.choices = opts.slice(0, 3);
+  game.paused = true; // 레벨업 동안 시간 정지
+  const box = document.getElementById('cards');
+  box.innerHTML = '';
+  game.choices.forEach((a, i) => {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = '<div class="t">' + a.type + '</div><div class="n">' + a.name + '</div><div class="t">Lv.' + lv(a.id) + ' → Lv.' + (lv(a.id) + 1) + '</div><div class="d">' + a.desc + '</div><div class="t" style="margin-top:8px">[' + (i + 1) + ']</div>';
+    d.onclick = () => pick(i);
+    box.appendChild(d);
+  });
+  document.getElementById('lv').style.display = 'flex';
+}
+function pick(i) {
+  const a = game.choices && game.choices[i];
+  if (a) onCardPicked(a);
+}
+// ===== 수학 문제 (초5-1: 혼합계산, 약수와 배수, 약분과 통분, 다각형의 넓이) =====
+const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const pick1 = arr => arr[rnd(0, arr.length - 1)];
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+const lcm = (a, b) => a / gcd(a, b) * b;
+const GEN = [
+  () => { const a = rnd(10, 50), b = rnd(2, 9), c = rnd(2, 9); return { t: '혼합계산', q: a + ' + ' + b + ' × ' + c + ' = ?', a: a + b * c }; },
+  () => { const a = rnd(5, 30), b = rnd(5, 30), c = rnd(2, 9), d = rnd(1, 20); return { t: '혼합계산', q: '(' + a + ' + ' + b + ') × ' + c + ' − ' + d + ' = ?', a: (a + b) * c - d }; },
+  () => { const c = rnd(2, 9), k = rnd(2, 9), a = rnd(20, 60), d = rnd(1, 15); return { t: '혼합계산', q: a + ' − ' + (c * k) + ' ÷ ' + c + ' + ' + d + ' = ?', a: a - k + d }; },
+  () => { const n = pick1([12, 18, 20, 24, 28, 30, 36, 40, 45, 48, 60]); let c = 0; for (let i = 1; i <= n; i += 1) if (n % i === 0) c += 1; return { t: '약수와 배수', q: n + '의 약수는 모두 몇 개일까요?', a: c }; },
+  () => { const g = rnd(2, 9); let x = rnd(2, 6), y = rnd(2, 6); while (x === y) y = rnd(2, 6); return { t: '약수와 배수', q: (g * x) + '과(와) ' + (g * y) + '의 최대공약수는?', a: gcd(g * x, g * y) }; },
+  () => { const a = rnd(2, 12); let b = rnd(2, 12); while (a === b) b = rnd(2, 12); return { t: '약수와 배수', q: a + '과(와) ' + b + '의 최소공배수는?', a: lcm(a, b) }; },
+  () => { const g = rnd(2, 6); let p = rnd(1, 8), q = rnd(p + 1, 9); while (gcd(p, q) !== 1) { p = rnd(1, 8); q = rnd(p + 1, 9); } return { t: '약분과 통분', q: (g * q) + '분의 ' + (g * p) + '를 기약분수로 나타내면 분모와 분자의 합은?', a: p + q }; },
+  () => { const a = rnd(3, 12); let b = rnd(3, 12); while (a === b) b = rnd(3, 12); return { t: '약분과 통분', q: a + '분의 1과 ' + b + '분의 1을 통분할 때, 공통분모가 될 수 있는 가장 작은 수는?', a: lcm(a, b) }; },
+  () => { const b = rnd(3, 16), h = rnd(2, 12) * 2; return { t: '다각형의 넓이', q: '밑변이 ' + b + ' cm, 높이가 ' + h + ' cm인 삼각형의 넓이는 몇 cm²일까요?', a: b * h / 2 }; },
+  () => { const b = rnd(3, 16), h = rnd(2, 12); return { t: '다각형의 넓이', q: '밑변이 ' + b + ' cm, 높이가 ' + h + ' cm인 평행사변형의 넓이는 몇 cm²일까요?', a: b * h }; },
+  () => { const d1 = rnd(4, 16), d2 = rnd(2, 10) * 2; return { t: '다각형의 넓이', q: '두 대각선의 길이가 ' + d1 + ' cm, ' + d2 + ' cm인 마름모의 넓이는 몇 cm²일까요?', a: d1 * d2 / 2 }; },
+  () => { const a = rnd(3, 10), b = rnd(a + 1, 15), h = rnd(2, 8) * 2; return { t: '다각형의 넓이', q: '윗변 ' + a + ' cm, 아랫변 ' + b + ' cm, 높이 ' + h + ' cm인 사다리꼴의 넓이는 몇 cm²일까요?', a: (a + b) * h / 2 }; }
+];
+function makeOpts(ans) {
+  const s = new Set([ans]);
+  while (s.size < 4) { const v = ans + rnd(-6, 6); if (v > 0) s.add(v); }
+  return [...s].sort(() => Math.random() - 0.5);
+}
+function startQuiz(a) {
+  const g = pick1(GEN)();
+  const mc = Math.random() < 0.5; // 객관식과 주관식을 섞어서 출제
+  game.quiz = { a, g, mc, done: false, opts: mc ? makeOpts(g.a) : null };
+  document.getElementById('lv').style.display = 'none';
+  document.getElementById('qt').textContent = '[' + g.t + '] ' + a.name + ' Lv.' + (lv(a.id) + 1) + ' 도전!';
+  document.getElementById('qq').textContent = g.q;
+  document.getElementById('qf').textContent = '';
+  const box = document.getElementById('qa');
+  box.innerHTML = '';
+  if (mc) {
+    game.quiz.opts.forEach((v, i) => {
+      const b = document.createElement('button');
+      b.textContent = (i + 1) + ') ' + v;
+      b.onclick = () => answerQ(v);
+      box.appendChild(b);
+    });
+  } else {
+    const inp = document.createElement('input');
+    inp.type = 'number'; inp.placeholder = '정답'; inp.inputMode = 'numeric';
+    const ok = document.createElement('button');
+    ok.textContent = '확인';
+    ok.onclick = () => answerQ(inp.value);
+    inp.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') answerQ(inp.value); };
+    box.append(inp, ok);
+    setTimeout(() => inp.focus(), 50);
+  }
+  document.getElementById('qz').style.display = 'flex';
+}
+function answerQ(val) {
+  const q = game.quiz;
+  if (!q || q.done || val === '' || val == null) return;
+  q.done = true;
+  const f = document.getElementById('qf');
+  if (Number(val) === q.g.a) {
+    grant(q.a);
+    f.textContent = '정답! ' + q.a.name + ' Lv.' + lv(q.a.id) + ' 획득';
+  } else {
+    const d = Math.ceil(stat().maxHp * 0.05); // 오답 페널티: 최대 체력의 5%
+    player.hp = Math.max(1, player.hp - d);
+    f.textContent = '오답! 정답은 ' + q.g.a + '입니다. 체력 −' + d + ', 능력은 얻지 못했어요.';
+  }
+  const box = document.getElementById('qa');
+  box.innerHTML = '';
+  const nb = document.createElement('button');
+  nb.textContent = '계속';
+  nb.onclick = finishQuiz;
+  box.appendChild(nb);
+  setTimeout(() => nb.focus(), 150);
+}
+function finishQuiz() {
+  game.quiz = null;
+  document.getElementById('qz').style.display = 'none';
+  closeLevelUp();
+}
+function onCardPicked(a) { startQuiz(a); }
+function grant(a) {
+  player.ab[a.id] = lv(a.id) + 1;
+  if (a.id === 'hp') player.hp = Math.min(stat().maxHp, player.hp + 20);
+}
+function closeLevelUp() {
+  game.choices = null;
+  game.paused = false;
+  document.getElementById('lv').style.display = 'none';
+  checkLevel(); // 경험치가 남아 연속 레벨업이면 다시 카드 표시
+}
+
+// ===== 업데이트 =====
+function update(dt) {
+  if (game.over || game.paused) return; // paused: 2단계 레벨업 때 사용
+  game.time += dt;
+  const S = stat();
+
+  // 이동
+  let mx = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+  let my = (keys['s'] || keys['arrowdown'] ? 1 : 0) - (keys['w'] || keys['arrowup'] ? 1 : 0);
+  if (touch) { mx += touch.dx; my += touch.dy; }
+  const ml = Math.hypot(mx, my);
+  if (mx > 0.1) player.face = 1; else if (mx < -0.1) player.face = -1;
+  if (ml > 1) { mx /= ml; my /= ml; }
+  player.x += mx * S.speed * dt;
+  player.y += my * S.speed * dt;
+  player.inv = Math.max(0, player.inv - dt);
+
+  // 몬스터 생성 (시간이 지날수록 빨라짐)
+  game.spawnTimer -= dt;
+  const interval = Math.max(0.15, 1.0 - game.time / 90);
+  while (game.spawnTimer <= 0 && monsters.length < CFG.monster.maxCount) {
+    const a = Math.random() * Math.PI * 2;
+    const dist = Math.hypot(W, H) / 2 + 40;
+    monsters.push({
+      x: player.x + Math.cos(a) * dist,
+      y: player.y + Math.sin(a) * dist,
+      hp: CFG.monster.hp, speed: 45 + Math.random() * 30 + game.time * 0.3
+    });
+    game.spawnTimer += interval;
+  }
+  if (game.spawnTimer < 0) game.spawnTimer = 0;
+
+  // 몬스터 이동 + 서로 겹침 완화 + 플레이어 충돌
+  for (const m of monsters) {
+    const dx = player.x - m.x, dy = player.y - m.y, d = Math.hypot(dx, dy) || 1;
+    m.x += dx / d * m.speed * dt;
+    m.y += dy / d * m.speed * dt;
+    if (d < CFG.monster.r + CFG.player.r && player.inv <= 0) {
+      player.hp -= CFG.monster.dmg;
+      player.inv = CFG.player.invuln;
+      if (player.hp <= 0) { player.hp = 0; game.over = true; }
+    }
+  }
+  for (let i = 0; i < monsters.length; i += 1) {
+    for (let j = i + 1; j < Math.min(monsters.length, i + 8); j += 1) {
+      const a = monsters[i], b = monsters[j];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+      const min = CFG.monster.r * 2;
+      if (d > 0 && d < min) {
+        const push = (min - d) / 2;
+        a.x -= dx / d * push; a.y -= dy / d * push;
+        b.x += dx / d * push; b.y += dy / d * push;
+      }
+    }
+  }
+
+  // 자동 공격: 가장 가까운 몬스터에게 발사
+  game.fireTimer -= dt;
+  if (game.fireTimer <= 0 && monsters.length) {
+    let best = null, bd = Infinity;
+    for (const m of monsters) {
+      const d = Math.hypot(m.x - player.x, m.y - player.y);
+      if (d < bd) { bd = d; best = m; }
+    }
+    const n = 1 + Math.floor((lv('missile') - 1) / 2);
+    const base = Math.atan2(best.y - player.y, best.x - player.x);
+    for (let k = 0; k < n; k += 1) {
+      const a = base + (k - (n - 1) / 2) * 0.18;
+      bullets.push({ x: player.x, y: player.y, vx: Math.cos(a) * CFG.weapon.speed, vy: Math.sin(a) * CFG.weapon.speed, life: CFG.weapon.life, dmg: S.dmg });
+    }
+    game.fireTimer = S.cd;
+  }
+
+  // 투사체 이동 + 몬스터 충돌
+  for (const b of bullets) {
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    for (const m of monsters) {
+      if (m.hp > 0 && Math.hypot(m.x - b.x, m.y - b.y) < CFG.monster.r + CFG.weapon.r) {
+        m.hp -= b.dmg;
+        b.life = 0;
+        if (m.hp <= 0) { game.kills += 1; gems.push({ x: m.x, y: m.y }); }
+        break;
+      }
+    }
+  }
+  bullets = bullets.filter(b => b.life > 0);
+  monsters = monsters.filter(m => m.hp > 0);
+
+  // 경험치 보석: 범위 안에 들어오면 끌려오고, 닿으면 획득
+  for (const g of gems) {
+    const dx = player.x - g.x, dy = player.y - g.y, d = Math.hypot(dx, dy) || 1;
+    if (d < S.magnet) g.mag = true;
+    if (g.mag) { g.x += dx / d * CFG.gem.speed * dt; g.y += dy / d * CFG.gem.speed * dt; }
+    if (d < CFG.player.r + CFG.gem.r) { g.got = true; player.xp += CFG.gem.value; }
+  }
+  gems = gems.filter(g => !g.got);
+  checkLevel();
+}
+
+// ===== 그리기 =====
+function hash(i, j) {
+  let h = (i * 374761393 + j * 668265263) ^ 0x5bd1e995;
+  h = (h ^ (h >>> 13)) * 1274126177;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+// 바닷속 배경: 물빛 그라데이션 + 빛줄기 + 월드에 고정된 해초, 산호, 바위, 물방울
+function drawSea(cx, cy) {
+  const gr = ctx.createLinearGradient(0, 0, 0, H);
+  gr.addColorStop(0, '#0e4a6b'); gr.addColorStop(1, '#06182b');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(180,230,255,0.05)';
+  for (let k = 0; k < 4; k += 1) {
+    const x = ((k * 0.28 + game.time * 0.01) % 1.2) * W - 0.1 * W;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 60, 0); ctx.lineTo(x - 140, H); ctx.lineTo(x - 220, H); ctx.fill();
+  }
+  const cs = 128, t = game.time;
+  const i0 = Math.floor(cx / cs) - 1, j0 = Math.floor(cy / cs) - 1;
+  for (let i = i0; i <= i0 + Math.ceil(W / cs) + 2; i += 1) {
+    for (let j = j0; j <= j0 + Math.ceil(H / cs) + 2; j += 1) {
+      const r = hash(i, j);
+      if (r > 0.45) continue;
+      const x = i * cs + hash(j, i) * cs - cx, y = j * cs + hash(i + 7, j + 3) * cs - cy;
+      const kind = Math.floor(r / 0.45 * 4);
+      if (kind === 0) {
+        ctx.strokeStyle = 'rgba(46,160,110,0.45)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+        for (let s = -1; s <= 1; s += 1) {
+          const sw = Math.sin(t * 1.5 + i + s) * 6;
+          ctx.beginPath(); ctx.moveTo(x + s * 7, y);
+          ctx.quadraticCurveTo(x + s * 7 + sw, y - 20, x + s * 7 - sw, y - 40 - s * 6); ctx.stroke();
+        }
+      } else if (kind === 1) {
+        ctx.fillStyle = 'rgba(240,120,150,0.35)';
+        for (let s = 0; s < 4; s += 1) { ctx.beginPath(); ctx.arc(x + (s - 1.5) * 9, y - (s % 2) * 8, 8, 0, 7); ctx.fill(); }
+      } else if (kind === 2) {
+        ctx.fillStyle = 'rgba(20,50,70,0.55)';
+        ctx.beginPath(); ctx.ellipse(x, y, 22, 13, 0, 0, 7); ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(200,240,255,0.35)'; ctx.lineWidth = 1.5;
+        const by = y - ((t * 20 + r * 500) % 120);
+        ctx.beginPath(); ctx.arc(x, by, 3 + r * 6, 0, 7); ctx.stroke();
+      }
+    }
+  }
+}
+
+// 주인공: 성게
+function drawUrchin(x, y) {
+  const R = CFG.player.r, t = game.time, f = player.face || 1;
+  ctx.strokeStyle = '#3b1f5c'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (let k = 0; k < 18; k += 1) {
+    const a = k / 18 * Math.PI * 2 + t * 0.6, len = R + 7 + (k % 2) * 3;
+    ctx.moveTo(x + Math.cos(a) * R * 0.6, y + Math.sin(a) * R * 0.6);
+    ctx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+  }
+  ctx.stroke();
+  ctx.fillStyle = '#8e5fc4'; ctx.beginPath(); ctx.arc(x, y, R * 0.9, 0, 7); ctx.fill();
+  for (const ex of [-4, 4]) {
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x + ex + f * 1.5, y - 2, 3.4, 0, 7); ctx.fill();
+    ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(x + ex + f * 2.5, y - 2, 1.6, 0, 7); ctx.fill();
+  }
+  ctx.strokeStyle = '#3b1f5c'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(x + f * 1.5, y + 3, 3, 0.2, Math.PI - 0.2); ctx.stroke();
+}
+
+function draw() {
+  const cx = player.x - W / 2, cy = player.y - H / 2; // 카메라
+  drawSea(cx, cy);
+
+  // 경험치 보석
+  ctx.fillStyle = '#69db7c';
+  for (const g of gems) {
+    ctx.beginPath(); ctx.arc(g.x - cx, g.y - cy, CFG.gem.r, 0, 7); ctx.fill();
+  }
+  // 몬스터
+  ctx.fillStyle = '#d9534f';
+  for (const m of monsters) {
+    ctx.beginPath(); ctx.arc(m.x - cx, m.y - cy, CFG.monster.r, 0, 7); ctx.fill();
+  }
+  // 투사체
+  ctx.fillStyle = '#ffe066';
+  for (const b of bullets) {
+    ctx.beginPath(); ctx.arc(b.x - cx, b.y - cy, CFG.weapon.r, 0, 7); ctx.fill();
+  }
+  // 플레이어 (무적 시간에는 깜빡임)
+  if (!(player.inv > 0 && Math.floor(game.time * 20) % 2)) {
+    drawUrchin(W / 2, H / 2);
+  }
+  // 플레이어 체력바
+  ctx.fillStyle = '#000'; ctx.fillRect(W / 2 - 18, H / 2 + 18, 36, 5);
+  ctx.fillStyle = '#51cf66'; ctx.fillRect(W / 2 - 18, H / 2 + 18, 36 * player.hp / stat().maxHp, 5);
+
+  // 경험치 바
+  const pct = player.level >= CFG.maxLevel ? 1 : player.xp / need();
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, 14);
+  ctx.fillStyle = '#69db7c'; ctx.fillRect(0, 0, W * Math.min(1, pct), 14);
+  ctx.fillStyle = '#fff'; ctx.font = '12px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('Lv.' + player.level, W - 8, 11);
+
+  // HUD
+  const t = Math.floor(game.time), mm = String(Math.floor(t / 60)).padStart(2, '0'), ss = String(t % 60).padStart(2, '0');
+  ctx.fillStyle = '#fff'; ctx.font = '16px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('Lv.' + player.level + '   생존 ' + mm + ':' + ss + '   처치 ' + game.kills + '   HP ' + player.hp + '/' + stat().maxHp, 16, 40);
+
+  if (game.over) {
+    ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.font = '32px sans-serif'; ctx.fillText('게임 오버', W / 2, H / 2 - 10);
+    ctx.font = '16px sans-serif';
+    ctx.fillText('생존 ' + mm + ':' + ss + ' / 처치 ' + game.kills + ' · Enter 또는 화면 터치로 다시 시작', W / 2, H / 2 + 24);
+  }
+}
+
+// ===== 메인 루프 =====
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
